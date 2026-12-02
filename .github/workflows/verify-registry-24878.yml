@@ -1,0 +1,235 @@
+name: Verify optional relationships CSV
+
+on:
+  push:
+    branches:
+      - verify/meshkit-24878
+    paths:
+      - .github/workflows/verify-registry-24878.yml
+
+permissions:
+  contents: read
+
+jobs:
+  registry:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Check out the MeshKit baseline
+        uses: actions/checkout@v6
+        with:
+          repository: meshery/meshkit
+          ref: 96ae2680dcdc8450c9f4f985969c5971b0843354
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Confirm the regression and verify the fix
+        shell: bash
+        run: |
+          patch_file="$RUNNER_TEMP/meshkit-24878.patch"
+          baseline_log="$RUNNER_TEMP/meshkit-24878-baseline.jsonl"
+          cat > "$patch_file" <<'MESH_KIT_REGRESSION_PATCH'
+          diff --git a/registry/model.go b/registry/model.go
+          --- a/registry/model.go
+          +++ b/registry/model.go
+          @@ -788,7 +788,7 @@
+           
+           // Steps Involved:
+           
+          -//  1. Sheet Parsing: Parse the three sheets and prepare their respective csvHelper instances.
+          +//  1. Sheet Parsing: Parse the models and components, and parse relationships when a source is available.
+           //  2. Registrant-Based Processing:
+           //     2.1 Meshery: Use the Meshery components sheet as the source.
+           //     2.2 GitHub/ArtifactHub: Perform additional steps, such as determining the registrant type via the URL and generating a package. This package serves as the basis for component generation (refer to the MeshKit function for details).
+          @@ -810,7 +810,6 @@
+           	url := GoogleSpreadSheetURL + spreadsheeetID
+           	totalAvailableModels := 0
+           	spreadsheeetChan := make(chan SpreadsheetData)
+          -	relationshipUpdateChan := make(chan RelationshipCSV)
+           
+           	// Set default timeout if not specified
+           	if opts.ModelTimeout == 0 {
+          @@ -844,9 +843,12 @@
+           	if err != nil {
+           		return err
+           	}
+          -	relationshipCSVHelper, err := parseRelationshipSheet(url, modelName, relationshipSheetID, relationshipCSVFilePath)
+          -	if err != nil {
+          -		return err
+          +	var relationshipCSVHelper *RelationshipCSVHelper
+          +	if relationshipCSVFilePath != "" || spreadsheeetID != "" {
+          +		relationshipCSVHelper, err = parseRelationshipSheet(url, modelName, relationshipSheetID, relationshipCSVFilePath)
+          +		if err != nil {
+          +			return err
+          +		}
+           	}
+           	var wgForSpreadsheetUpdate sync.WaitGroup
+           	wgForSpreadsheetUpdate.Add(1)
+          @@ -854,16 +856,6 @@
+           	go func() {
+           		ProcessModelToComponentsMap(componentCSVHelper.Components)
+           		VerifyandUpdateSpreadsheet(spreadsheeetCred, &wgForSpreadsheetUpdate, srv, spreadsheeetChan, spreadsheeetID, modelCSVFilePath, componentCSVFilePath)
+          -	}()
+          -
+          -	var wgForRelationshipUpdates sync.WaitGroup
+          -	wgForRelationshipUpdates.Add(1)
+          -	go func() {
+          -		defer wgForRelationshipUpdates.Done()
+          -		for updatedRelationship := range relationshipUpdateChan {
+          -			// Collect the updated relationships
+          -			relationshipCSVHelper.UpdatedRelationships = append(relationshipCSVHelper.UpdatedRelationships, updatedRelationship)
+          -		}
+           	}()
+           
+           	// Pre-count models to be processed for progress tracking
+          @@ -1071,12 +1063,24 @@
+           
+           	wg.Wait()
+           	close(spreadsheeetChan)
+          -	ProcessRelationships(relationshipCSVHelper, relationshipUpdateChan, path)
+          -	close(relationshipUpdateChan)
+          -	wgForRelationshipUpdates.Wait()
+          -	err = relationshipCSVHelper.UpdateRelationshipSheet(srv, spreadsheeetCred, spreadsheeetID, relationshipCSVFilePath)
+          -	if err == nil {
+          -		Log.Info("Updated relationship to sheet.")
+          +	if relationshipCSVHelper != nil {
+          +		relationshipUpdateChan := make(chan RelationshipCSV)
+          +		var wgForRelationshipUpdates sync.WaitGroup
+          +		wgForRelationshipUpdates.Add(1)
+          +		go func() {
+          +			defer wgForRelationshipUpdates.Done()
+          +			for updatedRelationship := range relationshipUpdateChan {
+          +				relationshipCSVHelper.UpdatedRelationships = append(relationshipCSVHelper.UpdatedRelationships, updatedRelationship)
+          +			}
+          +		}()
+          +
+          +		ProcessRelationships(relationshipCSVHelper, relationshipUpdateChan, path)
+          +		close(relationshipUpdateChan)
+          +		wgForRelationshipUpdates.Wait()
+          +		err = relationshipCSVHelper.UpdateRelationshipSheet(srv, spreadsheeetCred, spreadsheeetID, relationshipCSVFilePath)
+          +		if err == nil {
+          +			Log.Info("Updated relationship to sheet.")
+          +		}
+           	}
+           	wgForSpreadsheetUpdate.Wait()
+           	return nil
+          diff --git a/registry/model_generation_test.go b/registry/model_generation_test.go
+          --- a/registry/model_generation_test.go
+          +++ b/registry/model_generation_test.go
+          @@ -3,12 +3,75 @@
+           import (
+           	"context"
+           	"fmt"
+          +	"io"
+          +	"os"
+          +	"path/filepath"
+           	"sync"
+           	"testing"
+           	"time"
+           
+           	"github.com/stretchr/testify/assert"
+          +	"github.com/stretchr/testify/require"
+           )
+          +
+          +func TestInvokeGenerationFromLocalCSVs(t *testing.T) {
+          +	previousLog, previousLogError, previousSpreadsheetURL := Log, LogError, GoogleSpreadSheetURL
+          +	Log = SetupLogger("local-csv-test", false, io.Discard)
+          +	LogError = Log
+          +	// A Sheets fallback must fail immediately without making a network request.
+          +	GoogleSpreadSheetURL = "://invalid-spreadsheet-url/"
+          +	t.Cleanup(func() {
+          +		Log, LogError, GoogleSpreadSheetURL = previousLog, previousLogError, previousSpreadsheetURL
+          +	})
+          +
+          +	for _, test := range []struct {
+          +		name              string
+          +		withRelationships bool
+          +	}{
+          +		{name: "without a relationships CSV"},
+          +		{name: "with a relationships CSV", withRelationships: true},
+          +	} {
+          +		t.Run(test.name, func(t *testing.T) {
+          +			inputDir := t.TempDir()
+          +			outputDir := t.TempDir()
+          +			writeCSV := func(name, content string) {
+          +				t.Helper()
+          +				require.NoError(t, os.WriteFile(filepath.Join(inputDir, name), []byte(content), 0o600))
+          +			}
+          +
+          +			writeCSV("Models.csv", ",,,,\n"+
+          +				"registrant,modelDisplayName,model,sourceURL,publishToRegistry\n"+
+          +				"meshery,Example,example,https://github.com/meshery/schemas/tree/definitions/example/v1.2.3/components,true\n")
+          +			writeCSV("Components.csv", ",,,,\n"+
+          +				"registrant,model,component,schema,capabilities\n"+
+          +				"meshery,example,Widget,{},[]\n")
+          +			if test.withRelationships {
+          +				writeCSV("Relationships.csv", ",,,,,,,\n"+
+          +					"Model,Version,kind,type,status,subType,PublishToRegistry,filename\n"+
+          +					"example,v1.2.3,edge,binding,approved,firewall,true,example-binding.json\n")
+          +			}
+          +
+          +			modelCSV, componentCSV, relationshipCSV, err := GetCsv(inputDir)
+          +			require.NoError(t, err)
+          +			var wg sync.WaitGroup
+          +			require.NoError(t, InvokeGenerationFromSheetWithOptions(
+          +				&wg, outputDir, 0, 0, "", "example", modelCSV, componentCSV, "",
+          +				relationshipCSV, 0, nil, DefaultGenerationOptions(),
+          +			))
+          +
+          +			modelDir := filepath.Join(outputDir, "example", "v1.2.3", "v1.0.0")
+          +			require.FileExists(t, filepath.Join(modelDir, "model.json"))
+          +			require.FileExists(t, filepath.Join(modelDir, "components", "Widget.json"))
+          +			relationshipsDir := filepath.Join(modelDir, "relationships")
+          +			if test.withRelationships {
+          +				require.FileExists(t, filepath.Join(relationshipsDir, "example-binding.json"))
+          +			} else {
+          +				_, err := os.Stat(relationshipsDir)
+          +				require.ErrorIs(t, err, os.ErrNotExist)
+          +			}
+          +		})
+          +	}
+          +}
+           
+           func TestGenerationOptionsTimeoutBehavior(t *testing.T) {
+           	// Test that timeout value is respected when set
+          MESH_KIT_REGRESSION_PATCH
+
+          git apply --check --whitespace=error-all "$patch_file"
+          git apply --include=registry/model_generation_test.go "$patch_file"
+
+          if go test -json ./registry -run '^TestInvokeGenerationFromLocalCSVs$' -count=1 -timeout=5m > "$baseline_log"; then
+            cat "$baseline_log"
+            echo "The baseline unexpectedly passed the regression."
+            exit 1
+          fi
+          cat "$baseline_log"
+          python3 - "$baseline_log" <<'CHECK_BASELINE'
+          import json
+          import sys
+
+          test = "TestInvokeGenerationFromLocalCSVs"
+          without_csv = f"{test}/without_a_relationships_CSV"
+          with_csv = f"{test}/with_a_relationships_CSV"
+          with open(sys.argv[1], encoding="utf-8") as log:
+              events = [json.loads(line) for line in log]
+
+          outcomes = {
+              event["Test"]: event["Action"]
+              for event in events
+              if event.get("Test") in (without_csv, with_csv)
+              and event["Action"] in ("pass", "fail", "skip")
+          }
+          expected = {without_csv: "fail", with_csv: "pass"}
+          if outcomes != expected:
+              raise SystemExit(f"Unexpected baseline results: {outcomes!r}. Expected: {expected!r}")
+
+          print("Baseline reproduced the failure only when the relationships CSV was absent.")
+          CHECK_BASELINE
+
+          git apply --include=registry/model.go "$patch_file"
+          git diff --check
+          go test -v ./registry -run '^TestInvokeGenerationFromLocalCSVs$' -count=1 -timeout=5m
